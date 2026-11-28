@@ -3,9 +3,11 @@
 // your server. (Apps are operated ON the server with the `weeny` command — ssh in.)
 // Agent-friendly by design: an agent can run every step except reading your inbox.
 import { readFileSync, existsSync, readdirSync, statSync, rmSync } from 'node:fs'
-import { execFileSync, execSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createInterface } from 'node:readline/promises'
 import { join, resolve, basename, relative, isAbsolute, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { feedbackHelp, runFeedback } from './feedback.mjs'
 import { onboardingHelp, onboardingNotice, runOnboarding, serverGuidance } from './onboarding.mjs'
@@ -59,6 +61,26 @@ const jsonOutput = cmd !== 'ssh' && optionsHead.includes('--json')
 if (!ENV.production && !jsonOutput && !wantsHelp) console.error(`STAGING: ${API} — isolated account and SSH profile`)
 
 const die = (msg, details = {}) => { console.error(jsonOutput ? JSON.stringify({ error: { message: msg, ...details } }) : `✗ ${msg}`); process.exit(1) }
+
+async function uploadArchive(dir, host, destination, useGitignore) {
+  const excludes = ['--exclude', '.git', '--exclude', 'node_modules']
+  if (useGitignore) excludes.push('--exclude-from', join(dir, '.gitignore'))
+  const tar = spawn('tar', ['-C', dir, ...excludes, '-czf', '-', '.'], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const ssh = spawn('ssh', [...SSH_FLAGS, host, `tar -xzf - -C ${shellQuote(destination)}`], { stdio: ['pipe', 'inherit', 'inherit'] })
+  try {
+    await Promise.all([
+      pipeline(tar.stdout, ssh.stdin),
+      ...[[tar, 'tar'], [ssh, 'ssh']].map(async ([child, name]) => {
+        const [code, signal] = await once(child, 'close')
+        if (code !== 0) throw new Error(`${name} exited with ${signal ?? `status ${code}`}`)
+      }),
+    ])
+  } finally {
+    for (const child of [tar, ssh]) {
+      if (child.exitCode === null && child.signalCode === null) child.kill()
+    }
+  }
+}
 
 function loadCreds() {
   if (CI_CREDS) return CI_CREDS
@@ -536,10 +558,9 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     try {
       execFileSync('rsync', ['-az', ...filters, ...copyDest, '-e', SSH_COMMAND, `${dir}/`, `${host}:${begin.incomingDir}/`], { stdio: 'inherit' })
     } catch {
-      // no rsync — tar over ssh into the same staging dir (host + incomingDir are safe
-      // server-generated tokens). Same empty-destination semantics; no delta.
-      const tarExcl = `--exclude .git --exclude node_modules${useGitignore ? ` --exclude-from=${shellQuote(join(dir, '.gitignore'))}` : ''}`
-      execSync(`tar -C ${shellQuote(dir)} ${tarExcl} -czf - . | ${SSH_COMMAND} ${shellQuote(host)} 'tar -xzf - -C ${begin.incomingDir}'`, { stdio: 'inherit' })
+      // Stream the archive without a local shell so paths work on Windows too.
+      try { await uploadArchive(dir, host, begin.incomingDir, useGitignore) }
+      catch (e) { die(`archive upload failed: ${e.message}`) }
     }
     console.log(`✓ uploaded`)
 
@@ -820,8 +841,10 @@ weeny-cloud route access ROUTE --public | --private [--allow EMAIL] [--domain DO
 weeny-cloud route status OPERATION_ID [--json]
 weeny-cloud route delete ROUTE
 
-Create reserves a URL. Deploy each named backend with --port NUMBER or
---port auto, then supply the full backend list to send traffic. Use
+Create uses NAME as a route name and adds a suffix to the HTTPS hostname.
+For example, route create monitor can return https://monitor-0d0c8f31-e37.onweeny.com.
+Deploy each named backend with --port NUMBER or --port auto, then supply the
+full backend list to send traffic. Use
 SERVER:PORT to target an existing listener directly. With --no-wait, use
 route status to follow the operation until removed backends are safe to restart.
 Use the HTTPS URL from route list as ROUTE. A bare name selects a reserved route.

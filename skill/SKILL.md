@@ -104,7 +104,9 @@ deps), any frontend: `curl https://weeny.cloud/recipes/default.txt`. Framework a
 
 With more than one server, pass its name or ID using `--server`.
 
-**3. Put it on the internet.** Reserve an HTTPS URL with `npx weeny-cloud route create`.
+**3. Put it on the internet.** `npx weeny-cloud route create monitor` prints a URL
+such as `https://monitor-0d0c8f31-e37.onweeny.com`. Use `monitor` as the route name
+in later CLI commands and the printed URL to visit the app.
 On the first web deploy, pass `--port NUMBER` for the app's configured listener or
 `--port auto` if the app reads `PORT`. Once healthy, attach it with
 `npx weeny-cloud route set-backends ROUTE --backend SERVER/APP`. Pass the full

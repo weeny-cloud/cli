@@ -3,9 +3,11 @@
 // your server. (Apps are operated ON the server with the `weeny` command — ssh in.)
 // Agent-friendly by design: an agent can run every step except reading your inbox.
 import { readFileSync, existsSync, readdirSync, statSync, rmSync } from 'node:fs'
-import { execFileSync, execSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createInterface } from 'node:readline/promises'
 import { join, resolve, basename, relative, isAbsolute, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { feedbackHelp, runFeedback } from './feedback.mjs'
 import { onboardingHelp, onboardingNotice, runOnboarding, serverGuidance } from './onboarding.mjs'
@@ -59,6 +61,26 @@ const jsonOutput = cmd !== 'ssh' && optionsHead.includes('--json')
 if (!ENV.production && !jsonOutput && !wantsHelp) console.error(`STAGING: ${API} — isolated account and SSH profile`)
 
 const die = (msg, details = {}) => { console.error(jsonOutput ? JSON.stringify({ error: { message: msg, ...details } }) : `✗ ${msg}`); process.exit(1) }
+
+async function uploadArchive(dir, host, destination, useGitignore) {
+  const excludes = ['--exclude', '.git', '--exclude', 'node_modules']
+  if (useGitignore) excludes.push('--exclude-from', join(dir, '.gitignore'))
+  const tar = spawn('tar', ['-C', dir, ...excludes, '-czf', '-', '.'], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const ssh = spawn('ssh', [...SSH_FLAGS, host, `tar -xzf - -C ${shellQuote(destination)}`], { stdio: ['pipe', 'inherit', 'inherit'] })
+  try {
+    await Promise.all([
+      pipeline(tar.stdout, ssh.stdin),
+      ...[[tar, 'tar'], [ssh, 'ssh']].map(async ([child, name]) => {
+        const [code, signal] = await once(child, 'close')
+        if (code !== 0) throw new Error(`${name} exited with ${signal ?? `status ${code}`}`)
+      }),
+    ])
+  } finally {
+    for (const child of [tar, ssh]) {
+      if (child.exitCode === null && child.signalCode === null) child.kill()
+    }
+  }
+}
 
 function loadCreds() {
   if (CI_CREDS) return CI_CREDS
@@ -513,18 +535,13 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     if (buildAdvice)
       console.error('1 GB RAM: larger builds may run out of memory. Prefer local/CI builds, then push prebuilt output; see /recipes/teeny.txt.')
 
-    // Ship SOURCE only. Always skip node_modules (must be built on the Linux server — Mac-built
-    // native binaries won't run there) and .git. Also respect .gitignore (build outputs like
-    // .next/dist, caches, .env) unless --all. We print what we skip — never silent.
+    // Ship source. Always skip .git and node_modules (local binaries may not run on Linux).
+    // Use .gitignore for additional exclusions unless --all was requested.
     const all = 'all' in f
     const useGitignore = !all && existsSync(join(dir, '.gitignore'))
     console.log(`→ pushing ${dir} → a new release of '${app}' on ${m.name}`)
     console.log(`  · never shipped: node_modules, .git (deps install on the server, inside the release)`)
-    if (useGitignore) console.log(`  · respecting .gitignore (build output, caches, .env stay local) — pass --all to override`)
-    if (useGitignore && existsSync(join(dir, '.env'))) {
-      try { if (/^\s*\.env/m.test(readFileSync(join(dir, '.gitignore'), 'utf8')))
-        console.log(`  · note: .env is gitignored → not shipped. Set secrets with 'weeny env ${app} KEY=value' (or --all to include it).`) } catch {}
-    }
+    if (useGitignore) console.log('  · using .gitignore for exclusions. Pass --all to override.')
     if (begin.defaults?.start?.length && !startArgv.length) console.log(`  · reusing remembered commands${begin.defaults.build ? ` (build: ${begin.defaults.build})` : ''}`)
 
     // Step 2: upload into the empty staging dir. No --delete needed — the destination is
@@ -536,10 +553,10 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     try {
       execFileSync('rsync', ['-az', ...filters, ...copyDest, '-e', SSH_COMMAND, `${dir}/`, `${host}:${begin.incomingDir}/`], { stdio: 'inherit' })
     } catch {
-      // no rsync — tar over ssh into the same staging dir (host + incomingDir are safe
-      // server-generated tokens). Same empty-destination semantics; no delta.
-      const tarExcl = `--exclude .git --exclude node_modules${useGitignore ? ` --exclude-from=${shellQuote(join(dir, '.gitignore'))}` : ''}`
-      execSync(`tar -C ${shellQuote(dir)} ${tarExcl} -czf - . | ${SSH_COMMAND} ${shellQuote(host)} 'tar -xzf - -C ${begin.incomingDir}'`, { stdio: 'inherit' })
+      // Stream the archive without a local shell so paths work on Windows too.
+      if (useGitignore) console.error('  · tar reads .gitignore as tar patterns. Root-anchored entries and negations can behave differently than in Git.')
+      try { await uploadArchive(dir, host, begin.incomingDir, useGitignore) }
+      catch (e) { die(`archive upload failed: ${e.message}`) }
     }
     console.log(`✓ uploaded`)
 
@@ -754,8 +771,9 @@ On a multi-server account, pass the destination name or ID with --server.
 Each push builds in a fresh release while the current app serves. It then stops the
 app, switches releases and starts the new process. A failed startup restores the
 previous release. Use route set-backends for a live traffic handoff.
-The upload skips .git and node_modules;
-respects .gitignore (--all to override). Rollback: weeny rollback <app> on the server.
+The upload skips .git and node_modules. It uses .gitignore for other exclusions
+unless you pass --all. The tar fallback reads .gitignore as tar patterns, which
+can differ from Git rules. Roll back with weeny rollback <app> on the server.
 For an HTTPS backend, use --port NUMBER for the app's configured listener or
 --port auto if it reads PORT. Later pushes reuse the port. Attach with
 route set-backends after the app is healthy. Use --origin-route ROUTE if the
@@ -820,8 +838,10 @@ weeny-cloud route access ROUTE --public | --private [--allow EMAIL] [--domain DO
 weeny-cloud route status OPERATION_ID [--json]
 weeny-cloud route delete ROUTE
 
-Create reserves a URL. Deploy each named backend with --port NUMBER or
---port auto, then supply the full backend list to send traffic. Use
+Create uses NAME as a route name and adds a suffix to the HTTPS hostname.
+For example, route create monitor can return https://monitor-0d0c8f31-e37.onweeny.com.
+Deploy each named backend with --port NUMBER or --port auto, then supply the
+full backend list to send traffic. Use
 SERVER:PORT to target an existing listener directly. With --no-wait, use
 route status to follow the operation until removed backends are safe to restart.
 Use the HTTPS URL from route list as ROUTE. A bare name selects a reserved route.

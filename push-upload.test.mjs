@@ -1,10 +1,29 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+
+test('Windows cmd.exe treats the old single-quoted ssh executable name literally', {
+  skip: process.platform !== 'win32' && 'requires native Windows cmd.exe',
+}, () => {
+  const run = command => spawnSync(command, {
+    shell: process.env.ComSpec || 'cmd.exe', encoding: 'utf8', timeout: 10000, windowsHide: true,
+  })
+
+  const unquoted = run('echo archive | ssh -V')
+  assert.ifError(unquoted.error)
+  assert.equal(unquoted.status, 0, unquoted.stderr)
+  assert.match(unquoted.stderr, /OpenSSH/i)
+
+  const legacy = run("echo archive | 'ssh' -V")
+  assert.ifError(legacy.error)
+  assert.notEqual(legacy.status, 0)
+  assert.match(legacy.stderr, /'ssh'/i)
+})
 
 test('push without rsync streams the archive from paths with spaces and checks both exit codes', t => {
   const temp = mkdtempSync(join(tmpdir(), 'weeny-push-'))
@@ -45,6 +64,7 @@ test('push without rsync streams the archive from paths with spaces and checks b
     assert.deepEqual(readFileSync(join(result.destination, 'payload.bin')), files['payload.bin'])
     for (const name of ['.git', 'node_modules']) assert.ok(!existsSync(join(result.destination, name)))
     assert.equal(existsSync(join(result.destination, '.env')), options.includes('--all'))
+    assert.equal(result.stderr.includes('tar reads .gitignore as tar patterns'), !options.includes('--all'))
   }
 
   for (const [program, status] of [['tar', 2], ['ssh', 255]]) {
@@ -53,4 +73,10 @@ test('push without rsync streams the archive from paths with spaces and checks b
     assert.match(result.stderr, new RegExp(`archive upload failed: ${program} exited with status ${status}`))
     assert.doesNotMatch(result.stdout, /uploaded|deployment finalized/)
   }
+
+  writeFileSync(join(source, 'large.bin'), randomBytes(1024 * 1024))
+  const earlyExit = run('ssh early exit', [], 'ssh-early')
+  assert.equal(earlyExit.status, 1, earlyExit.stderr)
+  assert.match(earlyExit.stderr, /archive upload failed/)
+  assert.doesNotMatch(earlyExit.stdout, /uploaded|deployment finalized/)
 })

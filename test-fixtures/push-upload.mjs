@@ -46,6 +46,9 @@ childProcess.spawn = (program, args, options) => {
   if (WEENY_TEST_UPLOAD_FAILURE === 'ssh') {
     return spawn(process.execPath, ['-e', "process.stdin.resume(); process.stdin.on('end', () => { process.exitCode = 255 })"], options)
   }
+  if (WEENY_TEST_UPLOAD_FAILURE === 'ssh-early') {
+    return spawn(process.execPath, ['-e', 'process.exitCode = 255'], options)
+  }
   return spawn(tar, ['-xzf', '-', '-C', WEENY_TEST_DESTINATION], options)
 }
 

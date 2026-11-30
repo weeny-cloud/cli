@@ -30,15 +30,18 @@ test('records the push failure stage and client version without transmitting com
       assert.equal(options.headers.Authorization, 'Bearer private-token')
       if (url.endsWith('/api/cli-diagnostics')) {
         writeFileSync(process.env.DIAGNOSTIC_OUTPUT, options.body)
-        return new Response(null, { status: 503 })
+        return new Response(null, { status: Number(process.env.DIAGNOSTIC_STATUS) })
       }
       assert.ok(url.endsWith('/api/machines'))
       return Response.json({ machines: [{ id: '${machineId}', name: 'private-server', status: 'running', reachable: 'tunnel' }],
         cliDiagnostics: process.env.FIXTURE_MODE === 'old-control' ? undefined : 1 })
     }
-    childProcess.execFileSync = (cmd, args) => {
+    const runChild = childProcess.execFileSync
+    childProcess.execFileSync = (cmd, args, options) => {
       assert.equal(cmd, 'ssh')
       assert.equal(args.at(-1), 'weeny _deploy-begin sample')
+      if (process.env.FIXTURE_MODE === 'ssh-stderr')
+        return runChild(process.execPath, ['-e', 'console.error("private SSH output"); process.exit(255)'], options)
       if (process.env.FIXTURE_MODE === 'bad-reply') return 'cropped .json containing private-internal-output'
       if (process.env.FIXTURE_MODE === 'old-server')
         throw Object.assign(Error('remote failure'), { status: 1, stderr: 'unknown command: _deploy-begin\\n' })
@@ -49,9 +52,9 @@ test('records the push failure stage and client version without transmitting com
   const baseEnv = { ...process.env, CI: 'true', WEENY_ENV: 'staging', WEENY_API: 'http://127.0.0.1:3123',
     WEENY_CONFIG_DIR: profile, DIAGNOSTIC_OUTPUT: output }
   delete baseEnv.WEENY_TOKEN
-  const run = mode => spawnSync(process.execPath,
-    ['--import', pathToFileURL(preload).href, cli, 'push', source, 'sample', '--', 'private-argument'],
-    { env: { ...baseEnv, FIXTURE_MODE: mode }, encoding: 'utf8', timeout: 5000 })
+  const run = (mode, status = 503, flags = []) => spawnSync(process.execPath,
+    ['--import', pathToFileURL(preload).href, cli, 'push', source, 'sample', ...flags, '--', 'private-argument'],
+    { env: { ...baseEnv, FIXTURE_MODE: mode, DIAGNOSTIC_STATUS: String(status) }, encoding: 'utf8', timeout: 5000 })
 
   for (const [mode, reason, message] of [
     ['timeout', 'ssh_timeout', /SSH failed before the upload/],
@@ -64,6 +67,7 @@ test('records the push failure stage and client version without transmitting com
     const raw = readFileSync(output, 'utf8')
     const fields = JSON.parse(raw)
     assert.match(result.stderr, new RegExp(fields.attemptId))
+    assert.match(result.stderr, /diagnostic not confirmed/)
     assert.equal(fields.clientVersion, version)
     assert.equal(fields.reason, reason)
     assert.equal(fields.phase, 'deploy_begin')
@@ -77,5 +81,21 @@ test('records the push failure stage and client version without transmitting com
   rmSync(output)
   const old = run('old-control')
   assert.equal(old.status, 1, old.stderr)
+  assert.match(old.stderr, /diagnostic not confirmed/)
   assert.throws(() => readFileSync(output), { code: 'ENOENT' })
+
+  const accepted = run('timeout', 204)
+  assert.equal(accepted.status, 1, accepted.stderr)
+  assert.match(accepted.stderr, new RegExp(JSON.parse(readFileSync(output, 'utf8')).attemptId))
+  assert.doesNotMatch(accepted.stderr, /diagnostic not confirmed/)
+
+  for (const status of [204, 429]) {
+    const result = run('ssh-stderr', status, ['--json'])
+    assert.equal(result.status, 1, result.stderr)
+    const { error } = JSON.parse(result.stderr)
+    assert.equal(error.attemptId, JSON.parse(readFileSync(output, 'utf8')).attemptId)
+    assert.equal(error.diagnosticConfirmed, status === 204)
+    assert.match(error.message, /SSH failed before the upload/)
+    assert.doesNotMatch(result.stderr, /private SSH output/)
+  }
 })

@@ -61,7 +61,7 @@ const wantsHelp = ['help','--help','-h'].includes(cmd) || (cmd === 'ssh'
 const jsonOutput = cmd !== 'ssh' && optionsHead.includes('--json')
 if (!ENV.production && !jsonOutput && !wantsHelp) console.error(`STAGING: ${API} — isolated account and SSH profile`)
 
-let attempt, diagnosticsSupported
+let attempt, diagnosticsSupported, pendingJsonError
 class AttemptExit extends Error {
   constructor(status) { super(); this.status = status }
 }
@@ -69,9 +69,12 @@ const stop = status => {
   if (attempt) throw new AttemptExit(status)
   process.exit(status)
 }
-const printError = (message, details) => console.error(jsonOutput
-  ? JSON.stringify({ error: { message, ...details, ...(attempt ? { attemptId: attempt.id } : {}) } })
-  : `✗ ${message}`)
+function printError(message, details) {
+  if (!jsonOutput) return console.error(`✗ ${message}`)
+  const error = { message, ...details }
+  if (attempt) pendingJsonError = error
+  else console.error(JSON.stringify({ error }))
+}
 const die = (message, details) => { printError(message, details); stop(1) }
 
 function startAttempt(operation) {
@@ -81,17 +84,18 @@ function startAttempt(operation) {
   return attempt
 }
 async function reportAttempt(trace, exitCode) {
-  if (!diagnosticsSupported) return
+  if (!diagnosticsSupported) return false
   try {
     const { token } = loadCreds() ?? {}
-    if (!token) return
+    if (!token) return false
     const response = await proxyFetch(API + '/api/cli-diagnostics', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(750),
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(trace.event(exitCode)),
     })
-    await response.body?.cancel()
-  } catch {} // Optional diagnostics never decide the command's outcome.
+    await response.body?.cancel().catch(() => {})
+    return response.ok
+  } catch { return false } // Optional diagnostics never decide the command's outcome.
 }
 
 async function uploadArchive(dir, host, destination, useGitignore) {
@@ -561,7 +565,9 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     trace.advance('deploy_begin')
     let out
     try {
-      out = execFileSync('ssh', [...SSH_FLAGS, host, `weeny _deploy-begin ${app}`], { encoding: 'utf8' })
+      out = execFileSync('ssh', [...SSH_FLAGS, host, `weeny _deploy-begin ${app}`], {
+        encoding: 'utf8', ...(jsonOutput ? { stdio: ['inherit', 'pipe', 'pipe'] } : {}),
+      })
     } catch (error) {
       trace.sshExit = error.status ?? undefined
       trace.reason = sshFailure(error)
@@ -1055,7 +1061,13 @@ else { console.error(`unknown command: ${cmd}\n`); commandList(); process.exit(1
 } finally {
   if (attempt) {
     const exitCode = process.exitCode ?? 0
-    if (exitCode && !jsonOutput) console.error(`Weeny Cloud attempt ${attempt.id} (CLI ${attempt.event(exitCode).clientVersion})`)
-    await reportAttempt(attempt, exitCode)
+    const diagnosticConfirmed = await reportAttempt(attempt, exitCode)
+    if (pendingJsonError) {
+      console.error(JSON.stringify({ error: { ...pendingJsonError, attemptId: attempt.id, diagnosticConfirmed } }))
+    } else if (exitCode && !jsonOutput) {
+      const version = attempt.event(exitCode).clientVersion
+      const delivery = diagnosticConfirmed ? '' : ', diagnostic not confirmed'
+      console.error(`Weeny Cloud attempt ${attempt.id} (CLI ${version}${delivery})`)
+    }
   }
 }

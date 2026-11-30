@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url))
@@ -50,7 +50,7 @@ test('records the push failure stage and client version without transmitting com
     WEENY_CONFIG_DIR: profile, DIAGNOSTIC_OUTPUT: output }
   delete baseEnv.WEENY_TOKEN
   const run = mode => spawnSync(process.execPath,
-    ['--import', preload, cli, 'push', source, 'sample', '--', 'private-argument'],
+    ['--import', pathToFileURL(preload).href, cli, 'push', source, 'sample', '--', 'private-argument'],
     { env: { ...baseEnv, FIXTURE_MODE: mode }, encoding: 'utf8', timeout: 5000 })
 
   for (const [mode, reason, message] of [

@@ -292,3 +292,14 @@ selects a reserved route.
 `route access shop --private --allow person@example.com` replaces the entire
 private access list. Repeat `--allow` and `--domain` for every email and domain
 you want to keep. The owner always retains access.
+
+### Reporting a failed push or SSH connection
+
+If a command prints a Weeny Cloud attempt reference, include it in your
+feedback so support can find the CLI version and failing stage. The CLI
+reports bounded transport and deployment diagnostics when the control plane
+supports them. The reports contain timings, outcome codes and byte counts,
+with no command arguments, file contents, credentials or SSH output.
+If `npx` stops before the CLI starts, include `npm --version` and whether
+the runner allocated a terminal. `npx --yes weeny-cloud …` answers the npm
+installation prompt.

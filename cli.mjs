@@ -18,6 +18,7 @@ import { profileAccessError, profileDirectory, writeProfile, checkProfileWritabl
 import { proxyCommand } from './ssh-command.mjs'
 import { proxyFetch, webSocketProxyAgent } from './proxy-network.mjs'
 import { siteFiles } from './site.mjs'
+import { newAttempt, sshFailure } from './diagnostics.mjs'
 import { accountCommands, accountValueOptions, parseOptions, selectMachine } from './account-commands.mjs'
 
 const SELF = fileURLToPath(import.meta.url)   // absolute path to this cli.mjs (for ProxyCommand)
@@ -60,7 +61,38 @@ const wantsHelp = ['help','--help','-h'].includes(cmd) || (cmd === 'ssh'
 const jsonOutput = cmd !== 'ssh' && optionsHead.includes('--json')
 if (!ENV.production && !jsonOutput && !wantsHelp) console.error(`STAGING: ${API} — isolated account and SSH profile`)
 
-const die = (msg, details = {}) => { console.error(jsonOutput ? JSON.stringify({ error: { message: msg, ...details } }) : `✗ ${msg}`); process.exit(1) }
+let attempt, diagnosticsSupported
+class AttemptExit extends Error {
+  constructor(status) { super(); this.status = status }
+}
+const stop = status => {
+  if (attempt) throw new AttemptExit(status)
+  process.exit(status)
+}
+const printError = (message, details) => console.error(jsonOutput
+  ? JSON.stringify({ error: { message, ...details, ...(attempt ? { attemptId: attempt.id } : {}) } })
+  : `✗ ${message}`)
+const die = (message, details) => { printError(message, details); stop(1) }
+
+function startAttempt(operation) {
+  attempt = newAttempt(operation)
+  // OpenSSH and rsync inherit this ID when they launch the relay locally.
+  process.env.WEENY_PARENT_ATTEMPT_ID = attempt.id
+  return attempt
+}
+async function reportAttempt(trace, exitCode) {
+  if (!diagnosticsSupported) return
+  try {
+    const { token } = loadCreds() ?? {}
+    if (!token) return
+    const response = await proxyFetch(API + '/api/cli-diagnostics', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(750),
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(trace.event(exitCode)),
+    })
+    await response.body?.cancel()
+  } catch {} // Optional diagnostics never decide the command's outcome.
+}
 
 async function uploadArchive(dir, host, destination, useGitignore) {
   const excludes = ['--exclude', '.git', '--exclude', 'node_modules']
@@ -103,12 +135,13 @@ async function call(path, { method = 'GET', body, auth = true } = {}) {
   const res = await proxyFetch(API + path, { method, headers, body: body ? JSON.stringify(body) : undefined,
     ...(ENV.production ? {} : { redirect: 'error' }) })
   const json = await res.json().catch(() => ({}))
+  if (attempt && !res.ok) attempt.httpStatus = res.status
   if (res.status === 401 && auth) die('session expired or revoked — run: npx weeny-cloud login')
   if (res.status === 402 && !jsonOutput) {
     console.error(`\n${json.statusMessage || json.message || 'Subscription required'}`)
     const url = json.data?.checkoutUrl
     if (url) console.error(`\nSort it out here:\n\n  ${url}\n\nThen run this command again.`)
-    process.exit(1)
+    stop(1)
   }
   if (!res.ok) {
     if (json.data?.code === 'builder_profile_required' && !jsonOutput) onboardingNotice(json.data.onboarding)
@@ -124,6 +157,7 @@ async function call(path, { method = 'GET', body, auth = true } = {}) {
     die(errorMessage, { status: res.status, data: json.data,
       ...(cancelCheckoutCommand ? {nextCommand:cancelCheckoutCommand} : {}) })
   }
+  if (path === '/api/machines' && method === 'GET') diagnosticsSupported = json.cliDiagnostics === 1
   return json
 }
 
@@ -254,22 +288,39 @@ const sshTarget = async (m) => {
 
 async function runningMachine(server) {
   const { machines } = await call('/api/machines')
-  return wakeMachine(selectMachine(machines, server))
+  let machine
+  try { machine = selectMachine(machines, server) }
+  catch (error) {
+    if (attempt) attempt.reason = 'server_selection'
+    throw error
+  }
+  if (attempt) {
+    attempt.machineId = machine.id
+    attempt.transport = machine.reachable === 'tunnel' ? 'relay' : 'direct'
+    attempt.advance('readiness')
+  }
+  return wakeMachine(machine)
 }
 
 async function wakeMachine(waking) {
   if (waking.status === 'running') return waking
-  if (!['sleeping', 'resuming'].includes(waking.status)) die(`${waking.name} (status: ${waking.status}) — check: npx weeny-cloud server status`)
+  if (!['sleeping', 'resuming'].includes(waking.status)) {
+    if (attempt) attempt.reason = 'server_not_running'
+    die(`${waking.name} (status: ${waking.status}) — check: npx weeny-cloud server status`)
+  }
   if (!jsonOutput) console.error('→ waking your server…')
   if (waking.status === 'sleeping') await call(`/api/machines/${waking.id}/resume`, { method: 'POST' })
-  for (let attempt = 0; attempt < 60; attempt++) {
+  for (let poll = 0; poll < 60; poll++) {
     await new Promise(r => setTimeout(r, 5000))
     const { machines } = await call('/api/machines')
     const current = machines.find(x => x.id === waking.id)
     if (current?.status === 'running') return current
-    if (!current || !['sleeping', 'resuming'].includes(current.status))
+    if (!current || !['sleeping', 'resuming'].includes(current.status)) {
+      if (attempt) attempt.reason = 'wake_failed'
       die(`server could not wake (status: ${current?.status ?? 'missing'}) — check: npx weeny-cloud`)
+    }
   }
+  if (attempt) attempt.reason = 'wake_timeout'
   die('server is still waking after 5 minutes — check: npx weeny-cloud, then retry')
 }
 
@@ -499,19 +550,38 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     try { if (!statSync(dir).isDirectory()) die(`not a directory: ${dir}`) } catch { die(`no such directory: ${dir}`) }
     if (!/^[a-z0-9][a-z0-9-]*$/.test(app) || app.length > 40) die(`app name '${app}' must be lowercase letters, digits, hyphens (max 40) — pass one: npx weeny-cloud push ${pos[0] ?? '.'} <name>`)
 
+    const trace = startAttempt('push')
     const m = await runningMachine(f.server)
+    trace.advance('ssh_setup')
     const { host } = await sshTarget(m)   // writes/refreshes the ssh-config block (direct or tunnel)
 
     // Step 1: the box creates a unique empty staging dir for THIS push and tells us what
     // it already knows (current release, remembered commands) — so a doomed first push
     // fails here, before a single byte is uploaded.
-    let begin
+    trace.advance('deploy_begin')
+    let out
     try {
-      const out = execFileSync('ssh', [...SSH_FLAGS, host, `weeny _deploy-begin ${app}`], { encoding: 'utf8', stdio: ['inherit', 'pipe', 'inherit'] })
-      begin = JSON.parse(out.trim().split('\n').pop())
-    } catch {
-      die(`this server doesn't speak the push protocol — update it (ssh in and re-run the installer), or deploy on the server: weeny deploy ${app} --from <dir> -- <command>`)
+      out = execFileSync('ssh', [...SSH_FLAGS, host, `weeny _deploy-begin ${app}`], { encoding: 'utf8' })
+    } catch (error) {
+      trace.sshExit = error.status ?? undefined
+      trace.reason = sshFailure(error)
+      if (trace.reason === 'ssh_missing') die('OpenSSH client not found. Install it and retry.')
+      if (error.status === 255) die('SSH failed before the upload started. Run npx weeny-cloud ssh true to check the connection.')
+      if (/^unknown command: _deploy-begin\s*$/m.test(String(error.stderr ?? ''))) {
+        trace.reason = 'protocol_unsupported'
+        die(`This server CLI does not support push. Update the server CLI or run weeny deploy ${app} --from <dir> -- <command> on the server.`)
+      }
+      die('The server could not prepare the upload. See the SSH output above for the cause.')
     }
+    let begin
+    try { begin = JSON.parse(out.trim().split('\n').pop()) } catch {}
+    if (!begin || typeof begin.deploymentId !== 'string' || typeof begin.incomingDir !== 'string') {
+      trace.reason = 'invalid_reply'
+      die('The server returned an invalid response before the upload started. Retry after checking SSH connectivity.')
+    }
+    trace.deploymentId = begin.deploymentId
+    trace.serverRevision = begin.serverRevision
+    trace.advance('deploy_options')
     if (f.port === 'auto' && !begin.capabilities?.autoPort)
       die('this server needs an updated Weeny CLI before --port auto can be used')
     if ('user' in f && !begin.capabilities?.appUser)
@@ -550,13 +620,17 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     // (new inodes, so releases stay independent) — rsync's delta without the hardlinks.
     const filters = ['--exclude', '.git', '--exclude', 'node_modules', ...(useGitignore ? ['--filter', ':- .gitignore'] : [])]
     const copyDest = begin.baseReleaseId ? ['--copy-dest', `/apps/${app}/current`] : []
+    trace.advance('upload')
+    trace.upload = 'rsync'
     try {
       execFileSync('rsync', ['-az', ...filters, ...copyDest, '-e', SSH_COMMAND, `${dir}/`, `${host}:${begin.incomingDir}/`], { stdio: 'inherit' })
-    } catch {
+    } catch (error) {
+      trace.rsyncExit = Number.isInteger(error.status) ? error.status : undefined
+      trace.upload = 'tar'
       // Stream the archive without a local shell so paths work on Windows too.
       if (useGitignore) console.error('  · tar reads .gitignore as tar patterns. Root-anchored entries and negations can behave differently than in Git.')
       try { await uploadArchive(dir, host, begin.incomingDir, useGitignore) }
-      catch (e) { die(`archive upload failed: ${e.message}`) }
+      catch (e) { trace.reason = 'archive_failed'; die(`archive upload failed: ${e.message}`) }
     }
     console.log(`✓ uploaded`)
 
@@ -575,10 +649,13 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     if ('tag' in f) parts.push('--tag', shq(f.tag))
     if (git) parts.push('--git-b64', Buffer.from(JSON.stringify(git)).toString('base64'))
     if (startArgv.length) parts.push('--', ...startArgv.map(shq))
+    trace.advance('deploy_finalize')
     try { execFileSync('ssh', [...SSH_FLAGS, host, (buildAdvice ? 'WEENY_BUILD_ADVICE_SHOWN=1 ' : '') + parts.join(' ')], { stdio: 'inherit' }) }
     catch (e) {
+      trace.sshExit = e.status ?? undefined
+      trace.reason = e.status === 3 ? 'stale_release' : sshFailure(e)
       if (e.status === 3) console.error('  Rerun the same push command to keep its deployment options.')
-      process.exit(e.status ?? 1)
+      stop(e.status ?? 1)
     }
   },
 
@@ -587,14 +664,19 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     const rest = argv.slice(sshArgsStart)
     const server = sshArgsStart ? argv[1] : undefined
     if (sshArgsStart && (!server?.trim() || server.startsWith('-'))) die('--server needs a name or ID')
+    const trace = startAttempt('ssh')
     const m = await runningMachine(server)
+    trace.advance('ssh_setup')
     const { host } = await sshTarget(m)
+    trace.advance('ssh')
     const openShell = !rest.length || (rest.length === 1 && rest[0] === '--')
     try { execFileSync('ssh', [...SSH_FLAGS, ...(openShell ? ['-t'] : []), host, ...rest], { stdio: 'inherit' }) }
     catch (e) {
+      trace.sshExit = e.status ?? undefined
+      trace.reason = sshFailure(e)
       if (e.code === 'ENOENT') die('OpenSSH client not found. On Windows, install the OpenSSH Client optional feature, then reopen your terminal.')
       if (e.status === 255) console.error(`SSH exited 255 using configuration "${SSH_CONFIG}". See: npx weeny-cloud help ssh`)
-      process.exit(e.status ?? 1)
+      stop(e.status ?? 1)
     }
   },
 
@@ -608,19 +690,39 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     const m = machines.find(x => x.id === id)
     if (!m?.sshHostname || !m?.tunnelSecret) { process.stderr.write(`weeny: no tunnel for machine ${id}\n`); process.exit(1) }
     const url = `wss://${m.sshHostname}`
+    const trace = newAttempt('relay')
+    trace.machineId = m.id
+    trace.transport = 'relay'
+    trace.sentBytes = trace.receivedBytes = 0
+    const parent = process.env.WEENY_PARENT_ATTEMPT_ID
+    if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(parent ?? '')) trace.parentAttemptId = parent
+    trace.advance('relay_handshake')
     const agent = await webSocketProxyAgent(url)
     const ws = new WebSocket(url, { agent, headers: { Authorization: m.tunnelSecret } })
     ws.binaryType = 'nodebuffer'
-    let resumeInputTimer
-    const bail = (msg, code = 1) => { if (msg) process.stderr.write(`weeny: ${msg}\n`); try { ws.terminate() } catch {}; process.exit(code) }
+    let resumeInputTimer, failing = false, localEnd = false
+    async function bail(message, reason, status) {
+      if (failing) return
+      failing = true
+      process.stderr.write(`weeny: ${message}\n`)
+      trace.reason = reason
+      trace.relayStatus = status
+      // Flush the diagnostic separately from the terminated transport. SSH bytes
+      // and browser/proxy credentials never enter the event.
+      try { ws.terminate() } catch {}
+      await reportAttempt(trace, 1)
+      process.exit(1)
+    }
     ws.on('unexpected-response', (_r, res) => {
-      if (res.statusCode === 401) return bail('tunnel auth rejected')
-      if (agent && res.statusCode === 407) return bail('SSH proxy requires authentication (HTTP 407). Check HTTPS_PROXY.')
-      bail(`tunnel HTTP ${res.statusCode} — SSH session did not open; command did not run`)
+      if (res.statusCode === 401) return bail('tunnel auth rejected', 'relay_auth', 401)
+      if (agent && res.statusCode === 407) return bail('SSH proxy requires authentication (HTTP 407). Check HTTPS_PROXY.', 'relay_proxy_auth', 407)
+      return bail(`tunnel HTTP ${res.statusCode} — SSH session did not open; command did not run`, 'relay_http', res.statusCode)
     })
-    ws.on('error', (e) => bail(e.message))
+    ws.on('error', error => bail(error.message, ['ETIMEDOUT', 'ERR_SOCKET_CONNECTION_TIMEOUT'].includes(error.code) ? 'relay_timeout' : 'relay_network'))
     ws.on('open', () => {
+      trace.advance('relay_stream')
       process.stdin.on('data', (chunk) => {
+        trace.sentBytes += chunk.length
         ws.send(chunk, { binary: true })
         if (ws.bufferedAmount > (1 << 20)) {
           process.stdin.pause()
@@ -632,17 +734,23 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
           }, 20)
         }
       })
-      process.stdin.on('end', () => { try { ws.close() } catch {} })
+      process.stdin.on('end', () => { localEnd = true; try { ws.close() } catch {} })
     })
     ws.on('message', (data) => {
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      trace.receivedBytes += buf.length
       if (!process.stdout.write(buf)) { ws._socket?.pause?.(); process.stdout.once('drain', () => ws._socket?.resume?.()) }
     })
-    ws.on('close', () => {
+    ws.on('close', code => {
       clearInterval(resumeInputTimer)
       // Close the input handle even if it was paused for backpressure.
       // Leave stdout open so Node can flush queued SSH bytes before exiting.
       process.stdin.destroy()
+      if (!failing && !localEnd && code >= 1002 && code !== 1005) {
+        trace.reason = 'relay_closed'
+        trace.relayStatus = code
+        void reportAttempt(trace, 0)
+      }
     })
   },
 
@@ -942,5 +1050,12 @@ else if (SERVER_WORDS.has(cmd) || Object.hasOwn(OLD_TO_NEW, cmd) || Object.hasOw
 }
 else { console.error(`unknown command: ${cmd}\n`); commandList(); process.exit(1) }
 } catch (error) {
-  die(error.message ?? String(error))
+  if (!(error instanceof AttemptExit)) printError(error.message ?? String(error))
+  process.exitCode = error instanceof AttemptExit ? error.status : 1
+} finally {
+  if (attempt) {
+    const exitCode = process.exitCode ?? 0
+    if (exitCode && !jsonOutput) console.error(`Weeny Cloud attempt ${attempt.id} (CLI ${attempt.event(exitCode).clientVersion})`)
+    await reportAttempt(attempt, exitCode)
+  }
 }

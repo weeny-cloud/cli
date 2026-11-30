@@ -1,6 +1,6 @@
 {
   "name": "weeny-cloud",
-  "version": "0.18.1",
+  "version": "0.18.2",
   "description": "weeny.cloud — a real Linux server for coding agents. Free forever, with HTTPS, private sharing and backups.",
   "homepage": "https://weeny.cloud",
   "repository": {
@@ -31,6 +31,7 @@
     "environment.mjs",
     "profile.mjs",
     "ssh-command.mjs",
+    "diagnostics.mjs",
     "proxy-network.mjs",
     "resource-notices.mjs",
     "skill-updates.mjs",

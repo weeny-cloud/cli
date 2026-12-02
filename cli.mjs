@@ -290,6 +290,15 @@ const sshTarget = async (m) => {
   return { host: `root@${alias}`, key, alias }
 }
 
+const hostMoveMessage = 'Your server is moving to a new host. Your command did not run. Retry in about a minute.'
+
+function checkHostMove(machine) {
+  if (machine?.maintenanceReason === 'host_transfer') {
+    if (attempt) attempt.reason = 'server_not_running'
+    die(hostMoveMessage)
+  }
+}
+
 async function runningMachine(server) {
   const { machines } = await call('/api/machines')
   let machine
@@ -307,6 +316,7 @@ async function runningMachine(server) {
 }
 
 async function wakeMachine(waking) {
+  checkHostMove(waking)
   if (waking.status === 'running') return waking
   if (!['sleeping', 'resuming'].includes(waking.status)) {
     if (attempt) attempt.reason = 'server_not_running'
@@ -318,6 +328,7 @@ async function wakeMachine(waking) {
     await new Promise(r => setTimeout(r, 5000))
     const { machines } = await call('/api/machines')
     const current = machines.find(x => x.id === waking.id)
+    checkHostMove(current)
     if (current?.status === 'running') return current
     if (!current || !['sleeping', 'resuming'].includes(current.status)) {
       if (attempt) attempt.reason = 'wake_failed'
@@ -694,6 +705,7 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
     try { ({ WebSocket } = await import('ws')) } catch { process.stderr.write('weeny: the ws module is missing — reinstall weeny-cloud\n'); process.exit(1) }
     const { machines } = await call('/api/machines')
     const m = machines.find(x => x.id === id)
+    checkHostMove(m)
     if (!m?.sshHostname || !m?.tunnelSecret) { process.stderr.write(`weeny: no tunnel for machine ${id}\n`); process.exit(1) }
     const url = `wss://${m.sshHostname}`
     const trace = newAttempt('relay')
@@ -720,6 +732,8 @@ Deploying with a coding agent? Run this first so it knows how:  npx weeny-cloud 
       process.exit(1)
     }
     ws.on('unexpected-response', (_r, res) => {
+      if (res.statusCode === 503 && res.headers['x-weeny-maintenance-reason'] === 'host_transfer')
+        return bail(hostMoveMessage, 'relay_http', 503)
       if (res.statusCode === 401) return bail('tunnel auth rejected', 'relay_auth', 401)
       if (agent && res.statusCode === 407) return bail('SSH proxy requires authentication (HTTP 407). Check HTTPS_PROXY.', 'relay_proxy_auth', 407)
       return bail(`tunnel HTTP ${res.statusCode} — SSH session did not open; command did not run`, 'relay_http', res.statusCode)

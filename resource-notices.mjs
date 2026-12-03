@@ -9,9 +9,9 @@ export function resourceNoticesAllowed(argv, env = process.env) {
   return !env.CI && !env.WEENY_TOKEN && !argv.includes('--json') && !cmd.startsWith('_') &&
     !['ssh', 'exec', 'keys', 'token', 'login', 'logout', 'help', '--help', '-h', 'skill', 'feedback'].includes(cmd)
 }
-export async function maybeShowResourceNotices(environment, credentials, { now = Date.now(), fetchImpl = fetch, notify = console.error } = {}) {
+export async function maybeShowResourceNotices(environment, credentials, { now = Date.now(), fetchImpl = fetch, notify = console.error, accountId } = {}) {
   if (!credentials?.token) return
-  const id = createHash('sha256').update(environment.api + '\0' + credentials.token).digest('hex').slice(0, 20)
+  const id = createHash('sha256').update(environment.api + '\0' + credentials.token + (accountId || '')).digest('hex').slice(0, 20)
   const name = `resource-notices-${id}.json`, path = join(environment.dir, name)
   const save = state => {
     const tmp = path + '.' + randomUUID()
@@ -26,7 +26,7 @@ export async function maybeShowResourceNotices(environment, credentials, { now =
     if (Number.isFinite(state.checkedAt) && now >= state.checkedAt && now - state.checkedAt < 60_000) return
     save({ ...state, checkedAt: now }) // Offline/old control also backs off.
     const response = await fetchImpl(environment.api + '/api/resource-alerts', {
-      headers: { Authorization: `Bearer ${credentials.token}` }, redirect: 'error', signal: AbortSignal.timeout(1000),
+      headers: { Authorization: `Bearer ${credentials.token}`, ...(accountId ? {'X-Weeny-Account':accountId} : {}) }, redirect: 'error', signal: AbortSignal.timeout(1000),
     })
     if (!response.ok) return
     const data = await response.json(), shown = state.shown ?? {}, nextShown = {}

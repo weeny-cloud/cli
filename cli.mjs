@@ -28,6 +28,14 @@ const SELF = fileURLToPath(import.meta.url)   // absolute path to this cli.mjs (
 const relayApi = process.argv[2] === '_relay' && process.argv[4]
 const ENV = cliEnvironment(relayApi ? { ...process.env, WEENY_API: relayApi,
   WEENY_CONFIG_DIR: process.argv[5], WEENY_ENV: relayApi === 'https://weeny.cloud' ? 'production' : 'staging' } : process.env)
+// A leading account option leaves remote command arguments untouched.
+let accountId = process.env.WEENY_ACCOUNT
+if (process.argv[2] === '--account') {
+  accountId = process.argv[3]
+  if (!accountId || accountId.startsWith('-')) throw new Error('--account requires an ID from weeny-cloud accounts')
+  process.argv.splice(2,2)
+}
+if (relayApi && process.argv[6]) accountId = process.argv[6]
 const cmd = process.argv[2]
 const CI_CREDS = credentialsFromEnv(process.env, ENV, { sshRequired: cmd !== 'site' })
 const API = ENV.api
@@ -90,7 +98,7 @@ async function reportAttempt(trace, exitCode) {
     if (!token) return false
     const response = await proxyFetch(API + '/api/cli-diagnostics', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(750),
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, ...(accountId ? {'X-Weeny-Account':accountId} : {}), 'Content-Type': 'application/json' },
       body: JSON.stringify(trace.event(exitCode)),
     })
     await response.body?.cancel().catch(() => {})
@@ -134,6 +142,12 @@ async function call(path, { method = 'GET', body, auth = true } = {}) {
   if (auth) {
     const creds = loadCreds()
     if (!creds?.token) die(`not signed in — run: npx weeny-cloud login`)
+    if (accountId) headers['X-Weeny-Account'] = accountId
+    else {
+      const index = cmd === 'ssh' ? (sshArgsStart ? 0 : -1) : optionsHead.indexOf('--server')
+      const target = cmd === '_relay' ? argv[0] : index >= 0 ? optionsHead[index+1] : undefined
+      if (target) headers['X-Weeny-Server'] = target
+    }
     headers.Authorization = `Bearer ${creds.token}`
   }
   const res = await proxyFetch(API + path, { method, headers, body: body ? JSON.stringify(body) : undefined,
@@ -148,6 +162,7 @@ async function call(path, { method = 'GET', body, auth = true } = {}) {
     stop(1)
   }
   if (!res.ok) {
+    if (!jsonOutput && json.data?.accounts) console.error('Choose with --account ID before the command:\n' + json.data.accounts.map(a => a.name + '  ' + a.id).join('\n'))
     if (json.data?.code === 'builder_profile_required' && !jsonOutput) onboardingNotice(json.data.onboarding)
     if (!jsonOutput && method === 'POST' && path === '/api/machines' && (json.data?.guidance !== undefined || json.data?.offers || json.data?.code === 'waitlisted'))
       serverChoices({ ...json.data, status: 'waitlisted' }, json.data?.position)
@@ -201,6 +216,7 @@ function ensureSshConfig(m, keyPath) {
   if (CI_CREDS) lines.push('  GlobalKnownHostsFile /dev/null', '  BatchMode yes')
   if (tunnel) {
     const relay = [process.execPath, SELF, '_relay', m.id, API, DIR]
+    if (m.accountId || accountId) relay.push(m.accountId || accountId)
     lines.push(`  ProxyCommand ${proxyCommand(relay)}`,
       `  ServerAliveInterval 30`)
   } else {
@@ -386,6 +402,7 @@ function commandList() {
   npx weeny-cloud site             publish or roll back a static website
   npx weeny-cloud push [folder]    deploy this folder to your server (re-push = new release)
   npx weeny-cloud ssh [command]    go to the server — that's where the power is
+  npx weeny-cloud accounts         list account IDs for --account ID before a command
   npx weeny-cloud apps             every app you can reach — yours + shared with you
   npx weeny-cloud token <host>     bearer token to call a private app from a terminal/agent
   npx weeny-cloud keys             this account's device keys (list, --revoke, --register)
@@ -403,6 +420,10 @@ on the server, apps are run with \`weeny\` — bare \`weeny\` there explains its
 }
 
 const commands = {
+  async accounts() {
+    const { accounts } = await call('/api/accounts')
+    console.log(jsonOutput ? JSON.stringify(accounts) : accounts.map(a => `${a.name}  ${a.id}  ${a.role}`).join('\n'))
+  },
   async onboarding() {
     try { await runOnboarding(process.argv.slice(3), { call }) }
     catch (e) { die(e.message) }
@@ -831,6 +852,7 @@ Your Claude Code now knows how to deploy to weeny. Try: "deploy this app to ween
 }
 
 const HELP = {
+  accounts: `weeny-cloud accounts [--json] lists your accounts. Use weeny-cloud --account ID COMMAND or set WEENY_ACCOUNT.`,
   onboarding: onboardingHelp,
   feedback: feedbackHelp('npx weeny-cloud feedback'),
   login: `npx weeny-cloud login [--email x@y.com] [--code 123456]
@@ -1021,7 +1043,7 @@ try {
 // Never put notices or optional work in CI, the explicit installer, or SSH's byte relay.
 if (!wantsHelp && !jsonOutput && !process.env.CI && !CI_CREDS && cmd !== 'skill' && !cmd?.startsWith('_')) await maybeCheckUpdates(ENV, SELF, { fetchImpl: proxyFetch })
 try {
-  if (!wantsHelp && resourceNoticesAllowed(process.argv.slice(2))) await maybeShowResourceNotices(ENV, loadCreds(), { fetchImpl: proxyFetch })
+  if (!wantsHelp && resourceNoticesAllowed(process.argv.slice(2))) await maybeShowResourceNotices(ENV, loadCreds(), { fetchImpl: proxyFetch, accountId })
 } catch {} // Credential loading is optional here too; the command handles its own errors.
 const SERVER_WORDS = new Set(['deploy', 'start', 'stop', 'restart', 'releases', 'rollback', 'deployments', 'inspect', 'expose', 'unexpose', 'remove', 'env', 'domain', 'allow', 'revoke', 'health'])
 const OLD_TO_NEW = { run: 'deploy', rm: 'remove', list: '', ls: '', access: 'allow', guide: 'help' }

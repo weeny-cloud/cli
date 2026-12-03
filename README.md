@@ -17,6 +17,13 @@ npx weeny-cloud route set-backends demo --backend YOUR_SERVER/demo
 The example assumes the app listens on port 3000. Use `--port auto` if it reads
 `PORT`. Get your server name with `npx weeny-cloud server status`.
 
+## Shared accounts
+
+Use `npx weeny-cloud accounts` to see the accounts you can access. Select one with
+`npx weeny-cloud --account ACCOUNT_ID server status` or set `WEENY_ACCOUNT`.
+Within an account, `--server NAME_OR_ID` selects a server for push or SSH.
+Owners invite members and hand over ownership under **Account → People**.
+
 ## Publish a static site
 
 Build your site with its usual tools, then publish the finished files. Plain HTML

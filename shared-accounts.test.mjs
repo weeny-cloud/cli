@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 test('lists the signed-in user’s accounts and pins server requests to the chosen account', () => {
   const dir = mkdtempSync(join(tmpdir(), 'weeny-account-cli-'))
@@ -23,7 +23,7 @@ test('lists the signed-in user’s accounts and pins server requests to the chos
     const env = {...process.env,CI:'1',WEENY_ENV:'staging',WEENY_API:api,WEENY_CONFIG_DIR:dir}
     delete env.WEENY_TOKEN
     delete env.WEENY_ACCOUNT
-    const run = (...args) => spawnSync(process.execPath,['--import',preload,
+    const run = (...args) => spawnSync(process.execPath,['--import',pathToFileURL(preload).href,
       fileURLToPath(new URL('cli.mjs',import.meta.url)),...args],{env,encoding:'utf8'})
     const list = run('accounts','--json')
     assert.equal(list.status,0,list.stderr)

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // weeny-cloud — the weeny.cloud laptop CLI. Its whole job: get code and people TO
 // your server. (Apps are operated ON the server with the `weeny` command — ssh in.)
-// Agent-friendly by design: an agent can run every step except reading your inbox.
+// The user approves browser sign-in so a coding agent can work in the CLI.
 import { readFileSync, existsSync, readdirSync, statSync, rmSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -15,6 +15,7 @@ import { cliEnvironment, credentialsForOrigin, credentialsFromEnv } from './envi
 import { installSkill, maybeCheckUpdates } from './skill-updates.mjs'
 import { resourceNoticesAllowed, maybeShowResourceNotices } from './resource-notices.mjs'
 import { profileAccessError, profileDirectory, writeProfile, checkProfileWritable } from './profile.mjs'
+import { browserLogin } from './device-login.mjs'
 import { proxyCommand } from './ssh-command.mjs'
 import { proxyFetch, webSocketProxyAgent } from './proxy-network.mjs'
 import { siteFiles } from './site.mjs'
@@ -396,7 +397,7 @@ async function orient() {
 
 function commandList() {
   console.log(`
-  npx weeny-cloud login            sign in — weeny emails you a code
+  npx weeny-cloud login            sign in by approving access in your browser
   npx weeny-cloud onboarding      complete signup from the project context your agent already has
   npx weeny-cloud create          request a server using the current offers
   npx weeny-cloud site             publish or roll back a static website
@@ -435,8 +436,25 @@ const commands = {
     } catch (e) { die(e.message) }
   },
   async login() {
-    if (CI_CREDS) die('Unset WEENY_TOKEN before interactive login; CI uses the provided credentials')
+    if (CI_CREDS) die('Unset WEENY_TOKEN before login. CI uses the provided credentials.')
     checkProfileWritable(DIR)
+    const label = flags.label || `cli@${process.env.USER || 'unknown'}`
+    if (!flags.email && !flags.code) {
+      const credentials = await browserLogin(API, label, (url, code) => {
+        console.error(`Open ${url} and enter ${code} to approve access. Keep this command running.`)
+      })
+      if (credentials) {
+        writeProfile(CREDS, JSON.stringify({ ...credentials, apiBase: API }, null, 2))
+        if (jsonOutput) { console.log(JSON.stringify({ status: 'ok', email: credentials.email })); return }
+        console.log(`✓ signed in as ${credentials.email}`)
+        const me = await call('/api/me')
+        if (me.onboarding?.required && !me.onboarding.complete) return onboardingNotice(me.onboarding)
+        serverChoices(me.serverAccess, me.serverAccess?.position)
+        return
+      }
+      console.error('Browser approval is unavailable on this server. Use login --email YOUR_EMAIL to sign in with an email code.')
+      if (!process.stdin.isTTY) stop(1)
+    }
     const email = flags.email || await ask('email: ')
     if (!flags.code) {
       await call('/api/auth/code', { method: 'POST', body: { email }, auth: false })
@@ -448,7 +466,7 @@ const commands = {
       }
     }
     const code = flags.code || await ask('code: ')
-    const v = await call('/api/auth/verify', { method: 'POST', body: { email, code, client: 'cli', label: flags.label || `cli@${process.env.USER || 'unknown'}` }, auth: false })
+    const v = await call('/api/auth/verify', { method: 'POST', body: { email, code, client: 'cli', label }, auth: false })
     if (v.status === 'waitlisted' && !v.token) {
       serverChoices({ status: 'waitlisted' }, v.position)
       return
@@ -859,9 +877,10 @@ const HELP = {
 
 Sign in with your email — Weeny.Cloud sends a 6-digit code.
 After signup, the server reports current availability and terms.
-Non-interactive (for agents): pass --email first, then re-run with --email + --code.
-The code lands in the human's inbox — unless you already have access to their emails,
-stop and ask them to provide the code.
+Run login and open the link in your browser. Enter the code printed by the CLI
+and approve access. Coding agents should show the user the link and code while
+keeping the command running. The CLI saves the session for future commands.
+For email-code login, pass --email first, then --email and --code.
 Configuration: ${CREDS}
 If this folder is not writable (EPERM/EACCES), select a private writable profile and retry.
 PowerShell: $env:WEENY_CONFIG_DIR = Join-Path $env:LOCALAPPDATA 'Weeny'

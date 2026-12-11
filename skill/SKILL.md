@@ -46,9 +46,13 @@ shows the directory map and shell transitions.
 **1. Account + server** (on the user's machine):
 
 ```
-npx weeny-cloud login        # email → 6-digit code (ask the user to read it out)
+npx weeny-cloud login        # browser approval
 npx weeny-cloud create       # ~2 min; prints the ssh command
 ```
+
+Keep login running and show the user the browser link and CLI code it prints.
+The user approves access in their browser. Reuse the same private profile
+directory for subsequent commands.
 
 Lead with the free start: `create` gives seven days at 4GB, then the same server
 continues at 1GB free forever. No card, no automatic charge; apps and data stay.

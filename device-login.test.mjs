@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { browserLogin } from './device-login.mjs'
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url))
 const deviceCode = 'a'.repeat(43)
@@ -23,7 +24,9 @@ async function fixture(t, answer) {
     const input = request.headers['content-type']?.startsWith('application/json')
       ? (body && JSON.parse(body)) : Object.fromEntries(new URLSearchParams(body))
     requests.push({ path: request.url, input, authorization: request.headers.authorization })
-    const [status, result] = answer(request.url, requests, origin)
+    const reply = answer(request.url, requests, origin)
+    if (!reply) return // An unanswered poll represents a stalled connection.
+    const [status, result] = reply
     response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
   })
   server.listen(0, '127.0.0.1')
@@ -31,6 +34,7 @@ async function fixture(t, answer) {
   const origin = `http://127.0.0.1:${server.address().port}`
   t.after(async () => {
     server.close()
+    server.closeAllConnections()
     await rm(dir, { recursive: true, force: true })
   })
   return { dir, requests, origin, async run(...args) {
@@ -58,11 +62,12 @@ test('bare login works headlessly, waits for approval and stores credentials for
     if (path === '/api/accounts') return [200, { accounts: [{ id: 'test', name: 'Test' }] }]
     return [404, {}]
   })
-  const result = await f.run('login', '--label', 'agent-profile', '--json')
+  const result = await f.run('login', '--label', 'agent-profile')
   assert.equal(result.code, 0, result.stderr)
   assert.match(result.stderr, /\/oauth\/device and enter ABCD-EFGH/)
   assert.ok(!result.stderr.includes(deviceCode))
-  assert.deepEqual(JSON.parse(result.stdout), { status: 'ok', email })
+  assert.ok(result.stdout.includes(`signed in as ${email}`))
+  assert.equal(f.requests.length, 3) // Sign-in needs no post-approval account lookup.
   assert.deepEqual(f.requests[0].input, { client_id: 'weeny-cli', label: 'agent-profile' })
   assert.deepEqual(f.requests[2].input, {
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: 'weeny-cli', device_code: deviceCode,
@@ -88,4 +93,20 @@ test('login rejects verification links outside the API and offers email sign-in 
   assert.equal(fallback.code, 1)
   assert.match(fallback.stderr, /login --email YOUR_EMAIL/)
   assert.equal(older.requests.length, 1)
+})
+
+test('polling retains an approval request across a timeout and a temporary upstream failure', async t => {
+  const f = await fixture(t, (path, requests, origin) => {
+    if (path === '/oauth/device/code') return [200, grant(origin)]
+    if (requests.length === 2) return null
+    if (requests.length === 3) return [503, { statusMessage: 'Temporarily unavailable' }]
+    return [200, { access_token: token, token_type: 'Bearer', email }]
+  })
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  let requestsMade = 0
+  t.mock.method(AbortSignal, 'timeout', duration => timeout(++requestsMade === 2 ? 100 : duration))
+  let instructions = 0
+  assert.deepEqual(await browserLogin(f.origin, 'fixture', () => { instructions++ }), { token, email })
+  assert.equal(instructions, 1)
+  assert.deepEqual(f.requests.slice(1).map(({ input }) => input.device_code), Array(3).fill(deviceCode))
 })

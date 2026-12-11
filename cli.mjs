@@ -447,9 +447,7 @@ const commands = {
         writeProfile(CREDS, JSON.stringify({ ...credentials, apiBase: API }, null, 2))
         if (jsonOutput) { console.log(JSON.stringify({ status: 'ok', email: credentials.email })); return }
         console.log(`✓ signed in as ${credentials.email}`)
-        const me = await call('/api/me')
-        if (me.onboarding?.required && !me.onboarding.complete) return onboardingNotice(me.onboarding)
-        serverChoices(me.serverAccess, me.serverAccess?.position)
+        console.log('Run npx weeny-cloud to see your account and server options.')
         return
       }
       console.error('Browser approval is unavailable on this server. Use login --email YOUR_EMAIL to sign in with an email code.')
@@ -875,11 +873,10 @@ const HELP = {
   feedback: feedbackHelp('npx weeny-cloud feedback'),
   login: `npx weeny-cloud login [--email x@y.com] [--code 123456]
 
-Sign in with your email — Weeny.Cloud sends a 6-digit code.
-After signup, the server reports current availability and terms.
 Run login and open the link in your browser. Enter the code printed by the CLI
 and approve access. Coding agents should show the user the link and code while
 keeping the command running. The CLI saves the session for future commands.
+Run npx weeny-cloud to see your current server options.
 For email-code login, pass --email first, then --email and --code.
 Configuration: ${CREDS}
 If this folder is not writable (EPERM/EACCES), select a private writable profile and retry.

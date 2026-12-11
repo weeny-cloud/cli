@@ -84,7 +84,7 @@ export async function proxyFetch(url, options) {
   } catch (error) {
     if (!proxy || options?.signal?.aborted) throw error
     const hostname = new URL(url).hostname
-    throw new Error(`Could not reach ${hostname} through the configured proxy. Check your proxy settings.`)
+    throw new Error(`Could not reach ${hostname} through the configured proxy. Check your proxy settings.`, { cause: error.cause ?? error })
   }
 }
 

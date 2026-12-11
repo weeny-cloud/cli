@@ -7,7 +7,7 @@ the current server offers and their terms. Availability and billing guidance com
 from Weeny.Cloud, so the wording stays current without updating this package.
 
 ```
-npx weeny-cloud login          # email + code, agent-driveable
+npx weeny-cloud login          # approve access in your browser
 npx weeny-cloud create         # your server, ~2 min
 npx weeny-cloud route create demo --private
 npx weeny-cloud push ./demo demo --port 3000 --build "npm ci" -- npm start
@@ -16,6 +16,11 @@ npx weeny-cloud route set-backends demo --backend YOUR_SERVER/demo
 
 The example assumes the app listens on port 3000. Use `--port auto` if it reads
 `PORT`. Get your server name with `npx weeny-cloud server status`.
+
+Keep `login` running while you open the printed link and enter the CLI code in
+your browser. A coding agent can give you the link and code while it waits for
+approval. Reuse the same private profile directory to stay signed in. To sign
+in with an email code, run `npx weeny-cloud login --email YOUR_EMAIL`.
 
 ## Shared accounts
 
